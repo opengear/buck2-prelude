@@ -149,6 +149,7 @@ load(
 load(
     ":outputs.bzl",
     "LinkExtraction",
+    "RustDoctestSourceInfo",
     "RustcCompileOutput",
     "RustcLinkedOutput",
     "RustcOutput",
@@ -347,14 +348,60 @@ def generate_rustdoc_coverage(
 
     return output
 
-def generate_rustdoc_test(
-    ctx: AnalysisContext,
-    compile_ctx: CompileContext,
-    rlib: Artifact,
-    link_infos: dict[LibOutputStyle, LinkInfos],
-    params: BuildParams,
-    default_roots: list[str],
-) -> cmd_args:
+# The parts of a library's rustdoc `--test` command common to two commands:
+# the one that runs the doctests and the one that persists their source.
+RustdocTestAssembly = record(
+    # The rustdoc options that precede the crate root: `--test`,
+    # `-Zunstable-options`, and the toolchain's and target's rustdoc flags.
+    # Each command adds the rustdoc binary and `--test-builder` from the
+    # toolchain, per arch under a dual-arch toolchain.
+    rustdoc_options = field(cmd_args),
+    # The compile arguments from the crate root onward: the common rustc
+    # arguments, the library's own `--extern`, `--extern=proc_macro` for a
+    # proc macro, and the `-Clinker` and link-argsfile flags.
+    rustdoc_compile_args = field(cmd_args),
+    # Doctest env split into plain and path-bearing entries, as
+    # `rustc_action.py` consumes them.
+    plain_env = field(dict[str, cmd_args]),
+    path_env = field(dict[str, cmd_args]),
+    # The shared `_compute_common_args` result; its `reusable_args` feeds the
+    # persisted-source compile context.
+    common_args = field(CommonArgsInfo),
+    # Linker argsfile for a downstream consumer compile. It leaves out the
+    # crate's own merged link info. rustc links the library's object code from
+    # `crate_rlib` through the persisted bundle rlib's dependency on it. The
+    # crate's own `exported_linker_flags` and `exported_post_linker_flags` stay
+    # out of the consumer link.
+    consumer_linker_argsfile = field(Artifact),
+    # Doctest resource db passed to the run-test runtool.
+    resources = field(Artifact),
+    # `--remap-path-prefix` mapping symlinked srcs back to the package path.
+    remap_path_prefix = field(cmd_args),
+    # Inputs every consumer command must keep live.
+    hidden = field(list),
+    # The library's own `.rlib`.
+    crate_rlib = field(Artifact),
+    # The library's own `--extern=<name>=<lib>`, as `extern_arg` renders it,
+    # dynamic crate names included. A compile of the persisted doctest source
+    # binds the library under the crate name the rustdoc compile uses.
+    crate_extern = field(cmd_args),
+    # The linker plus its pre-args, emitted as `-Clinker=`.
+    linker = field(cmd_args),
+    internal_tools_info = field(RustInternalToolsInfo),
+    exec_is_windows = field(bool),
+    use_cbp = field(bool),
+)
+
+# Call this once per `rust_library` and pass the result to each command that
+# needs it. It declares outputs, the doctest resource db among them, and a
+# second call declares them again and fails analysis.
+def rustdoc_test_assembly(
+        ctx: AnalysisContext,
+        compile_ctx: CompileContext,
+        rlib: Artifact,
+        link_infos: dict[LibOutputStyle, LinkInfos],
+        params: BuildParams,
+        default_roots: list[str]) -> RustdocTestAssembly:
     toolchain_info = compile_ctx.toolchain_info
     if compile_ctx.arch_toolchain_info != None:
         asserts.true(
@@ -362,10 +409,6 @@ def generate_rustdoc_test(
             "dual-arch rustdoc test needs compiler and rustdoc unset",
         )
 
-    if not toolchain_info.nightly_features:
-        fail("Doctests use the unstable `--test-runtool` flag and require a toolchain with `nightly_features = True`")
-
-    internal_tools_info = compile_ctx.internal_tools_info
     doc_dep_ctx = DepCollectionContext(
         advanced_unstable_linking = compile_ctx.dep_ctx.advanced_unstable_linking,
         include_doc_deps = True,
@@ -465,12 +508,33 @@ def generate_rustdoc_test(
         has_content_based_path = False,
     )
 
-    if compile_ctx.exec_is_windows:
-        runtool = ["--test-runtool=cmd.exe", "--test-runtool-arg=/V:OFF", "--test-runtool-arg=/C"]
-    else:
-        runtool = ["--test-runtool=/usr/bin/env"]
+    consumer_link_args_output = make_link_args(
+        ctx,
+        ctx.actions,
+        compile_ctx.cxx_toolchain_info,
+        [
+            LinkArgs(flags = executable_args.extra_link_args),
+            get_link_args_for_strategy(
+                ctx.actions,
+                ctx.label,
+                compile_ctx.cxx_toolchain_info.linker_info,
+                doc_crate_deps.merged_link_infos,
+                params.dep_link_strategy,
+                prefer_stripped = False,
+                transformation_spec_context = None,
+            ),
+        ],
+    )
+    consumer_link_args_output.link_args.add(ctx.attrs.doc_linker_flags or [])
 
-    plain_env, path_env = process_env(compile_ctx, ctx.attrs.env)
+    consumer_linker_argsfile, _ = ctx.actions.write(
+        "{}/__{}_doctest_consumer_linker_args.txt".format(common_args.subdir, common_args.tempfile),
+        consumer_link_args_output.link_args,
+        allow_args = True,
+        has_content_based_path = False,
+    )
+
+    plain_env, path_env = process_env(compile_ctx, toolchain_info.rustdoc_env | ctx.attrs.env)
     doc_plain_env, doc_path_env = process_env(compile_ctx, ctx.attrs.doc_env)
     for k, v in doc_plain_env.items():
         path_env.pop(k, None)
@@ -479,51 +543,103 @@ def generate_rustdoc_test(
         plain_env.pop(k, None)
         path_env[k] = v
 
-    # `--test-runtool` is unstable.
-    plain_env["RUSTC_BOOTSTRAP"] = cmd_args("1")
-    unstable_options = ["-Zunstable-options"]
-
     if toolchain_info.rust_target_path != None:
         path_env["RUST_TARGET_PATH"] = toolchain_info.rust_target_path[DefaultInfo].default_outputs[0]
 
-    rustdoc_env = cmd_args(
-        [cmd_args("--env=", k, "=", v, delimiter = "") for k, v in plain_env.items()],
-        [cmd_args("--path-env=", k, "=", v, delimiter = "") for k, v in path_env.items()],
-    )
-    rustdoc_args = cmd_args(
+    # Each command puts its test-control flags, such as `--no-run` and
+    # `--persist-doctests`, between these options and `rustdoc_compile_args`.
+    # A flag after the crate root, which opens `rustdoc_compile_args`, reaches
+    # the tests as a test argument.
+    rustdoc_options = cmd_args(
         "--test",
-        unstable_options,
+        "-Zunstable-options",
         toolchain_info.rustdoc_flags,
         ctx.attrs.rustdoc_flags,
+    )
+    crate_extern = extern_arg([], attr_crate(ctx), rlib)
+
+    rustdoc_compile_args = cmd_args(
         common_args.args,
-        extern_arg([], attr_crate(ctx), rlib),
+        crate_extern,
         "--extern=proc_macro" if ctx.attrs.proc_macro else [],
         cmd_args(compile_ctx.linker_with_pre_args, format = "-Clinker={}"),
         cmd_args(linker_argsfile, format = "-Clink-arg=@{}"),
+    )
+
+    remap_path_prefix = cmd_args(
+        "--remap-path-prefix=",
+        compile_ctx.symlinked_srcs,
+        compile_ctx.path_sep,
+        "=",
+        compile_ctx.symlinked_srcs.owner.path,
+        compile_ctx.path_sep,
+        delimiter = "",
+    )
+
+    hidden = [
+        link_args_output.hidden,
+        executable_args.runtime_files,
+    ]
+
+    return RustdocTestAssembly(
+        rustdoc_options = rustdoc_options,
+        rustdoc_compile_args = rustdoc_compile_args,
+        plain_env = plain_env,
+        path_env = path_env,
+        common_args = common_args,
+        consumer_linker_argsfile = consumer_linker_argsfile,
+        resources = resources,
+        remap_path_prefix = remap_path_prefix,
+        hidden = hidden + [consumer_link_args_output.hidden],
+        crate_rlib = rlib,
+        crate_extern = crate_extern,
+        linker = compile_ctx.linker_with_pre_args,
+        internal_tools_info = compile_ctx.internal_tools_info,
+        exec_is_windows = compile_ctx.exec_is_windows,
+        use_cbp = getattr(ctx.attrs, "use_content_based_paths", False),
+    )
+
+def _rustdoc_test_env_args(plain_env: dict, path_env: dict) -> list:
+    return [
+        [cmd_args("--env=", k, "=", v, delimiter = "") for k, v in plain_env.items()],
+        [cmd_args("--path-env=", k, "=", v, delimiter = "") for k, v in path_env.items()],
+    ]
+
+# The rustdoc `--test` command that compiles and runs the crate's doctests:
+# the assembled compile context plus the run-test tail (runtool, resources,
+# color). Returned as a `cmd_args` for an `ExternalRunnerTestInfo`.
+def generate_rustdoc_test(
+        ctx: AnalysisContext,
+        compile_ctx: CompileContext,
+        assembly: RustdocTestAssembly) -> cmd_args:
+    toolchain_info = compile_ctx.toolchain_info
+    if not toolchain_info.nightly_features:
+        fail("Doctests use the unstable `--test-runtool` flag and require a toolchain with `nightly_features = True`")
+
+    if assembly.exec_is_windows:
+        runtool = ["--test-runtool=cmd.exe", "--test-runtool-arg=/V:OFF", "--test-runtool-arg=/C"]
+    else:
+        runtool = ["--test-runtool=/usr/bin/env"]
+
+    # `--test-runtool` is unstable.
+    plain_env = assembly.plain_env | {"RUSTC_BOOTSTRAP": cmd_args("1")}
+
+    rustdoc_env = cmd_args(_rustdoc_test_env_args(plain_env, assembly.path_env))
+    rustdoc_args = cmd_args(
+        assembly.rustdoc_options,
+        assembly.rustdoc_compile_args,
         runtool,
-        cmd_args(internal_tools_info.rustdoc_test_with_resources, format = "--test-runtool-arg={}"),
-        cmd_args("--test-runtool-arg=--resources=", resources, delimiter = ""),
+        cmd_args(assembly.internal_tools_info.rustdoc_test_with_resources, format = "--test-runtool-arg={}"),
+        cmd_args("--test-runtool-arg=--resources=", assembly.resources, delimiter = ""),
         "--color=always",
         "--test-args=--color=always",
-        cmd_args(
-            "--remap-path-prefix=",
-            compile_ctx.symlinked_srcs,
-            compile_ctx.path_sep,
-            "=",
-            compile_ctx.symlinked_srcs.owner.path,
-            compile_ctx.path_sep,
-            delimiter = "",
-        ),
-        hidden = [
-            link_args_output.hidden,
-            executable_args.runtime_files,
-        ],
+        assembly.remap_path_prefix,
+        hidden = assembly.hidden,
     )
-    use_cbp = getattr(ctx.attrs, "use_content_based_paths", False)
     if compile_ctx.arch_toolchain_info == None:
         return _long_command(
             ctx = ctx,
-            exe = internal_tools_info.rustc_action,
+            exe = assembly.internal_tools_info.rustc_action,
             args = cmd_args(
                 rustdoc_env,
                 toolchain_info.rustdoc,
@@ -531,8 +647,8 @@ def generate_rustdoc_test(
                 cmd_args("--test-builder=", toolchain_info.compiler, delimiter = ""),
                 rustdoc_args,
             ),
-            argfile_name = "{}.args".format(common_args.subdir),
-            has_content_based_path = use_cbp,
+            argfile_name = "{}.args".format(assembly.common_args.subdir),
+            has_content_based_path = assembly.use_cbp,
         )
 
     arch_commands = {}
@@ -545,23 +661,106 @@ def generate_rustdoc_test(
             "--rustc-action-separator",
             cmd_args("--test-builder=", variant.compiler, delimiter = ""),
             rustdoc_args,
-            common_args.arch_dependency_args[arch],
+            assembly.common_args.arch_dependency_args[arch],
             hidden = variant.runtime_and_plugin_inputs,
         )
         arch_commands[arch] = RustArchCommand(
-            wrapper = internal_tools_info.rustc_action,
+            wrapper = assembly.internal_tools_info.rustc_action,
             wrapper_argfile = at_argfile(
                 actions = ctx.actions,
-                name = "{}-doctest-{}.args".format(common_args.subdir, arch),
+                name = "{}-doctest-{}.args".format(assembly.common_args.subdir, arch),
                 args = args,
                 allow_args = True,
-                has_content_based_path = use_cbp,
+                has_content_based_path = assembly.use_cbp,
             ),
         )
     return rust_arch_action(
         actions = ctx.actions,
-        path = "{}-doctest-arch-action".format(common_args.subdir),
+        path = "{}-doctest-arch-action".format(assembly.common_args.subdir),
         arch_commands = arch_commands,
+    )
+
+# Declares a build action that runs rustdoc `--test --no-run
+# --persist-doctests <dir>`, which writes the generated doctest source under
+# <dir> for any edition. The layout under <dir> varies with the rustdoc
+# version and the edition (see `RustDoctestSourceInfo`), and the action
+# treats the directory as opaque. A downstream rule compiles the persisted
+# source with the compile context that the returned `RustDoctestSourceInfo`
+# records.
+def generate_rustdoc_persist(
+        ctx: AnalysisContext,
+        compile_ctx: CompileContext,
+        assembly: RustdocTestAssembly) -> RustDoctestSourceInfo:
+    source_dir = ctx.actions.declare_output(
+        "{}-doctest-src".format(assembly.common_args.subdir),
+        dir = True,
+        has_content_based_path = assembly.use_cbp,
+    )
+
+    if assembly.exec_is_windows:
+        runtool = ["--test-runtool=cmd.exe", "--test-runtool-arg=/V:OFF", "--test-runtool-arg=/C", "--test-runtool-arg=exit", "--test-runtool-arg=0"]
+    else:
+        runtool = ["--test-runtool=/usr/bin/true"]
+
+    # `--test-runtool` and `--persist-doctests` are unstable.
+    plain_env = assembly.plain_env | {"RUSTC_BOOTSTRAP": cmd_args("1")}
+
+    toolchain_info = compile_ctx.toolchain_info
+    rustdoc_cmd = cmd_args(
+        _rustdoc_test_env_args(plain_env, assembly.path_env),
+        toolchain_info.rustdoc,
+        "--rustc-action-separator",
+        cmd_args("--test-builder=", toolchain_info.compiler, delimiter = ""),
+        assembly.rustdoc_options,
+        "--no-run",
+        cmd_args(source_dir.as_output(), format = "--persist-doctests={}"),
+        runtool,
+        assembly.rustdoc_compile_args,
+        assembly.remap_path_prefix,
+        hidden = assembly.hidden,
+    )
+
+    persist_cmd = _long_command(
+        ctx = ctx,
+        exe = assembly.internal_tools_info.rustc_action,
+        args = rustdoc_cmd,
+        argfile_name = "{}-persist.args".format(assembly.common_args.subdir),
+        has_content_based_path = assembly.use_cbp,
+    )
+
+    # For a crate without doctests, rustdoc leaves the `--persist-doctests`
+    # directory uncreated. `ensure_output_dir` creates it empty after a
+    # successful run, and the declared output then exists for every crate.
+    ctx.actions.run(
+        cmd_args(
+            assembly.internal_tools_info.ensure_output_dir,
+            source_dir.as_output(),
+            persist_cmd,
+        ),
+        category = "rustdoc_persist",
+    )
+
+    return RustDoctestSourceInfo(
+        source_dir = source_dir,
+        crate_rlib = assembly.crate_rlib,
+        crate_extern_args = assembly.crate_extern,
+        compile_context_args = cmd_args(
+            assembly.common_args.reusable_args,
+            cmd_args(assembly.linker, format = "-Clinker={}"),
+            cmd_args(assembly.consumer_linker_argsfile, format = "-Clink-arg=@{}"),
+            assembly.remap_path_prefix,
+            hidden = assembly.hidden,
+        ),
+        env_args = cmd_args(_rustdoc_test_env_args(plain_env, assembly.path_env)),
+        clippy_wrapper = compile_ctx.clippy_wrapper,
+        clippy_lint_flags = _lint_flags(compile_ctx, infallible_diagnostics = True, is_clippy = True),
+        clippy_env = _clippy_conf_env(
+            actions = ctx.actions,
+            name = assembly.common_args.subdir + "-doctest-clippy-configuration",
+            toolchain_info = toolchain_info,
+            clippy_configuration = ctx.attrs.clippy_configuration,
+            has_content_based_path = assembly.use_cbp,
+        ),
     )
 
 def _archiver_command(ctx: AnalysisContext, compile_ctx: CompileContext, subdir: str, archive_cbp: bool) -> cmd_args:
@@ -884,24 +1083,13 @@ def rust_compile(
         )
 
     if emit == Emit("clippy"):
-        clippy_toml = None
-        if ctx.attrs.clippy_configuration:
-            clippy_toml = ctx.attrs.clippy_configuration[ClippyConfiguration].clippy_toml
-        elif toolchain_info.clippy_toml:
-            clippy_toml = toolchain_info.clippy_toml
-
-        if clippy_toml:
-            # Clippy wants to be given a path to a directory containing a
-            # clippy.toml (or .clippy.toml). Our buckconfig accepts an arbitrary
-            # label like //path/to:my-clippy.toml which may not have the
-            # filename that clippy looks for. Here we make a directory that
-            # symlinks the requested configuration file under the required name.
-            clippy_conf_dir = ctx.actions.symlinked_dir(
-                common_args.subdir + "-clippy-configuration",
-                {"clippy.toml": clippy_toml},
-                has_content_based_path = use_cbp,
-            )
-            emit_op.env["CLIPPY_CONF_DIR"] = clippy_conf_dir
+        emit_op.env.update(_clippy_conf_env(
+            actions = ctx.actions,
+            name = common_args.subdir + "-clippy-configuration",
+            toolchain_info = toolchain_info,
+            clippy_configuration = ctx.attrs.clippy_configuration,
+            has_content_based_path = use_cbp,
+        ))
 
     if emit == Emit("miri"):
         emit_op.env["MIRI_BE_RUSTC"] = "target"
@@ -1371,6 +1559,35 @@ def _lint_flags(compile_ctx: CompileContext, infallible_diagnostics: bool, is_cl
         _lintify("W", is_clippy, toolchain_info.warn_lints),
     )
 
+# The `CLIPPY_CONF_DIR` entry of clippy-driver's environment, or an empty dict
+# when neither `clippy_configuration` nor the toolchain sets a clippy.toml.
+# `clippy_configuration` wins over the toolchain's file.
+def _clippy_conf_env(
+        actions: AnalysisActions,
+        name: str,
+        toolchain_info: RustToolchainInfo,
+        clippy_configuration: Dependency | None,
+        has_content_based_path: bool) -> dict[str, Artifact]:
+    clippy_toml = None
+    if clippy_configuration:
+        clippy_toml = clippy_configuration[ClippyConfiguration].clippy_toml
+    elif toolchain_info.clippy_toml:
+        clippy_toml = toolchain_info.clippy_toml
+
+    if not clippy_toml:
+        return {}
+
+    # Clippy wants to be given a path to a directory containing a
+    # clippy.toml (or .clippy.toml). Our buckconfig accepts an arbitrary
+    # label like //path/to:my-clippy.toml which may not have the
+    # filename that clippy looks for. Here we make a directory that
+    # symlinks the requested configuration file under the required name.
+    return {"CLIPPY_CONF_DIR": actions.symlinked_dir(
+        name,
+        {"clippy.toml": clippy_toml},
+        has_content_based_path = has_content_based_path,
+    )}
+
 def _check_restricted_rustc_flags(flags: list[str | ResolvedStringWithMacros | Artifact], toolchain_info: RustToolchainInfo):
     if not toolchain_info.restricted_rustc_flags:
         return
@@ -1729,10 +1946,12 @@ def _compute_common_args(
     if not getattr(ctx.attrs, "uses_restricted_rustc_flags", False):
         _check_restricted_rustc_flags(ctx.attrs.rustc_flags, toolchain_info)
 
-    args = cmd_args(
+    crate_identity_args = cmd_args(
         cmd_args(compile_ctx.symlinked_srcs, compile_ctx.path_sep, root, delimiter = ""),
         crate_name_arg,
         "--crate-type={}".format(crate_type.value),
+    )
+    reusable_args = cmd_args(
         "-Crelocation-model={}".format(params.reloc_model.value),
         "--edition={}".format(edition),
         "-Cmetadata={}".format(_metadata(ctx, is_rustdoc_test)[0]),
@@ -1766,9 +1985,11 @@ def _compute_common_args(
         cmd_args(ctx.attrs.features, format = '--cfg=feature="{}"'),
         dep_args,
     )
+    args = cmd_args(crate_identity_args, reusable_args)
 
     common_args = CommonArgsInfo(
         args = args,
+        reusable_args = reusable_args,
         arch_dependency_args = arch_dependency_args,
         subdir = subdir,
         tempfile = tempfile,
