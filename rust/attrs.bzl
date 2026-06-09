@@ -314,7 +314,18 @@ def rust_common_attributes(is_binary: bool):
                 `rust_library` also when running its documentation tests.
             """,
             ),
-            "separate_debug_info": attrs.bool(default = False),
+            "separate_debug_info": attrs.bool(
+                default = False,
+                doc = """
+                Ship this target's linked output with its debug information separated
+                out of band. The `[debuginfo]` sub-target holds it: a `.debuginfo`
+                gnu-debuglink sidecar for an ELF output, or a `.dSYM` bundle for a
+                Mach-O output. On a `rust_library` the attribute applies to the
+                cdylib crate type only, and the split debug info appears at
+                `[cdylib][debuginfo]`. On a binary, analysis fails when the Rust
+                toolchain sets `advanced_unstable_linking`.
+            """,
+            ),
             "use_content_based_paths": attrs.bool(default = True),
             "uses_restricted_rustc_flags": attrs.bool(default = False),
             "_exec_os_type": buck.exec_os_type_arg(),
