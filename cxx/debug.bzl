@@ -22,3 +22,22 @@ SplitDebugMode = enum(
     # info (e.g. `dSYM`, `dwp`).
     "split",
 )
+
+# The container that holds a shipped binary's debug information out of band.
+# `get_split_debug_container` derives it from the toolchain's linker type and
+# `split_debug_mode`. A target requests the separation with its
+# `separate_debug_info` attr, and this enum selects the mechanism for the
+# target's binary format.
+SplitDebugContainer = enum(
+    # The link keeps debug info where the compile wrote it. A rule uses this
+    # value when the target leaves `separate_debug_info` off.
+    # `get_split_debug_container` returns it under a split mode, which already
+    # keeps debug info out of the binary, and for a linker type other than gnu
+    # or darwin.
+    "none",
+    # ELF: strip the binary, moving its DWARF to a `.debuginfo` gnu-debuglink
+    # sidecar.
+    "gnu_debuglink",
+    # Mach-O: a UUID-matched `.dSYM` bundle from `-Csplit-debuginfo=packed`.
+    "dsym",
+)
