@@ -9,9 +9,14 @@
 
 # A linker wrapper that links and splits debug info in one action. It takes the
 # real linker command line, which holds exactly one `-o <output>`, the path the
-# stripped binary goes to. rustc runs it as `-Clinker`. The wrapper links to a
-# `$BUCK_SCRATCH_PATH` scratch path (the full-debug binary, never a Buck output,
-# so CAS does not store its DWARF), then:
+# stripped binary goes to. rustc runs it as `-Clinker`, and a cxx executable
+# link runs it around the linker command.
+#
+# The wrapper links the full-debug binary into scratch space, outside the
+# action's declared outputs. An action stores only its declared outputs in the
+# content-addressed store (CAS). Here those are the stripped binary and the
+# sidecar, and the DWARF enters the store once, inside the sidecar. From the
+# scratch binary the wrapper runs two objcopy passes:
 #   - objcopy --only-keep-debug  scratch -> the declared `.debuginfo` sidecar
 #   - objcopy --strip-debug --keep-file-symbols
 #       --remove-section=.pseudo_probe --remove-section=.pseudo_probe_desc

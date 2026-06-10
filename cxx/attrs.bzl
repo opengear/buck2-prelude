@@ -632,7 +632,20 @@ def cxx_binary_and_test_attrs():
                 dictionary to give the part after the `header_namespace` yourself.
             """,
             ),
-            "separate_debug_info": attrs.bool(default = False),
+            "separate_debug_info": attrs.bool(
+                default = False,
+                doc = """
+                Ship this binary with its debug information separated out of band.
+                The `[debuginfo]` sub-target holds the separated debug information.
+                On a gnu toolchain with `split_debug_mode = none`, the link action
+                moves the DWARF into a `.debuginfo` sidecar and writes a stripped
+                executable whose `.gnu_debuglink` section names the sidecar. On that
+                path, analysis fails when the target also sets `bolt_profile` on a
+                toolchain with BOLT enabled. With `split_debug_mode = split`, each
+                clang compile writes its object's debug information to a `.dwo`
+                file, and `[debuginfo]` materializes those files.
+            """,
+            ),
             "_build_info": BUILD_INFO_ATTR,
             "_cxx_hacks": attrs.dep(default = "prelude//cxx/tools:cxx_hacks"),
             "_cxx_toolchain": toolchains_common.cxx(DefaultExecGroup),
