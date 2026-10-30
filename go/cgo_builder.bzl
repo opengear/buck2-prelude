@@ -140,6 +140,7 @@ def _cgo(
         ["--go", go_toolchain.cgo],
         "--",
         cmd_args(outs[names.cgo_gotypes].as_output(), parent = 1, format = "-objdir={}", hidden = [out.as_output() for out in outs.values()]),
+        ["-importpath", pkg_import_path],
         ["-trimpath", trimpath_replaces],
         ["-import_runtime_cgo=false"] if unimport_runtime_cgo else [],
         ["-import_syscall=false"] if unimport_syscall else [],
