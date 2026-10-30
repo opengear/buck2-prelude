@@ -41,7 +41,8 @@ load(
     "make_link_importcfg",
     "merge_pkgs",
 )
-load(":toolchain.bzl", "GoToolchainInfo", "get_toolchain_env_vars")
+load(":compile.bzl", "ACTION_METADATA_ENV", "go_wrapper_action_id_cmd")
+load(":toolchain.bzl", "GoToolchainInfo", "get_toolchain_env_vars", "go_wrapper_named_path_flags")
 
 # Provider wrapping packages used for linking.
 GoPkgLinkInfo = provider(
@@ -141,25 +142,23 @@ def link(
     final_output_name = ctx.label.name + file_extension
     output = ctx.actions.declare_output(ctx.label.name + "-tmp" + file_extension, has_content_based_path = True)
 
-    cmd = cmd_args()
-
-    cmd.add(go_toolchain.go_wrapper)
-    cmd.add(["--go", go_toolchain.linker])
-
     # Give internally-linked Go binaries a content-hash NT_GNU_BUILD_ID note.
     # Buck has no artifact content at analysis time, so reserve a zeroed note here
     # (-B 0x00..00) that the wrapper fills with sha256 post-link -- rewriting only a
     # still-all-zero descriptor, so an external link keeps its C++-set build-id.
     elf_go_os = ["linux", "android", "freebsd", "netbsd", "openbsd", "dragonfly", "illumos", "solaris"]
     emit_build_id = build_mode in [GoBuildMode("exe"), GoBuildMode("pie")] and link_mode in [None, "internal"] and go_toolchain.env_go_os in elf_go_os
-    if emit_build_id:
-        cmd.add("--gnu-build-id")  # wrapper flag, must precede "--"
 
-    cmd.add("--")
+    buildid_tool = go_toolchain.buildid
+
+    wrapper, tools = go_wrapper_action_id_cmd(ctx.actions, go_toolchain, go_toolchain.linker)
+    if emit_build_id:
+        wrapper.add("--gnu-build-id")
+
+    cmd = cmd_args()
     cmd.add(go_toolchain.linker_flags)
 
     cmd.add("-buildmode=" + _build_mode_param(build_mode))
-    cmd.add("-buildid=")  # Setting to a static buildid helps make the binary reproducible.
     if emit_build_id:
         cmd.add("-B", "0x" + "00" * 20)  # reserve a 20-byte NT_GNU_BUILD_ID slot in PT_NOTE
 
@@ -190,6 +189,7 @@ def link(
     if link_mode != None:
         cmd.add("-linkmode", link_mode)
 
+    linker_wrapper = None
     cxx_toolchain_available = CxxToolchainInfo in ctx.attrs._cxx_toolchain
     if cxx_toolchain_available:
         cxx_toolchain = ctx.attrs._cxx_toolchain[CxxToolchainInfo]
@@ -213,10 +213,13 @@ def link(
         )
         ext_link_args = cmd_args(hidden = ext_link_args_output.hidden, quote = "shell")
 
+        # The external linker and its files stay out of the action ID, as
+        # they stay out of cmd/go's.
+        #
         # Toolchain linker_flags must precede the objects, not go via cmd/link's -extldflags (which
         # it emits last): otherwise -Wl,-Bsymbolic-functions overrides cmd/link's own -Wl,-Bsymbolic
         # for c-shared, leaving runtime cgo data symbols preemptible and breaking the link.
-        ext_link_args.add(cxx_toolchain.linker_info.linker_flags)
+        ext_link_args.add(tools.tag_artifacts(cxx_toolchain.linker_info.linker_flags))
         ext_link_args.add(executable_args.extra_link_args)
         ext_link_args.add(external_linker_flags)
         ext_link_args.add(ext_link_args_output.link_args)
@@ -251,7 +254,7 @@ def link(
             is_executable = True,
             has_content_based_path = True,
         )
-        cmd.add("-extld", linker_wrapper, cmd_args(hidden = [cxx_link_cmd, ext_link_args, ext_link_args_output.hidden]))
+        cmd.add("-extld", tools.tag_artifacts(linker_wrapper), cmd_args(hidden = [tools.tag_artifacts(cxx_toolchain.linker_info.linker), ext_link_argfile, ext_link_args, ext_link_args_output.hidden]))
         # Kept here (not in the argfile) because these carry libraries (-lc, -ldl, ...) that must
         # follow the objects, and cmd/link emits -extldflags last.
         cmd.add(
@@ -271,10 +274,15 @@ def link(
         _link(
             go_stdlib_value = go_stdlib.dynamic_value,
             env_vars = env,
+            wrapper = wrapper,
             link_args = cmd,
             main_pkg = main,
             deps_pkgs = all_pkgs,
             shared = use_shared_code,
+            build_mode = build_mode,
+            buildid_tool = buildid_tool,
+            tools = tools,
+            extld = linker_wrapper,
             identifier = identifier_prefix,
             out = output.as_output(),
             allow_cache_upload = go_toolchain.allow_cache_upload,
@@ -296,10 +304,15 @@ def _link_impl(
     actions: AnalysisActions,
     go_stdlib_value: ResolvedDynamicValue,
     env_vars: dict[str, str | cmd_args | Artifact],
+    wrapper: cmd_args,
     link_args: cmd_args,
     main_pkg: GoPkg,
     deps_pkgs: dict[str, GoPkg],
     shared: bool,
+    build_mode: GoBuildMode,
+    buildid_tool: RunInfo | None,
+    tools: ArtifactTag,
+    extld: Artifact | None,
     identifier: str,
     out: OutputArtifact,
     allow_cache_upload: bool | None,
@@ -309,14 +322,46 @@ def _link_impl(
     deps = merge_pkgs([go_stdlib_value.pkgs, deps_pkgs])
     importcfg = make_link_importcfg(actions, deps, shared)
     main_pkg_o = main_pkg.archive_file_shared if shared else main_pkg.archive_file
+    main_pkg_x = main_pkg.export_file_shared if shared else main_pkg.export_file
+
+    buildid_flags = [
+        ["--buildid-tool", tools.tag_artifacts(buildid_tool)],
+        ["--main-export", main_pkg_x],
+        # A c-archive keeps the action ID in the content ID's place. `go tool
+        # buildid -w` reads a file's build ID before it writes the content ID,
+        # and it cannot read an ar archive of host objects.
+        ["--write-content-id"] if build_mode != GoBuildMode("c_archive") else [],
+    ] if buildid_tool else []
+
+    # The paths of the target's own artifacts contain the target's name. The
+    # external linker script contains the C linker's path on the build
+    # machine, and the script's path contains the hash of that content.
+    named_paths = go_wrapper_named_path_flags({
+        "extld": tools.tag_artifacts(extld) if extld else None,
+        "importcfg": importcfg,
+        "main": main_pkg_o,
+    })
 
     cmd = [
+        wrapper,
+        buildid_flags,
+        named_paths,
+        "--",
         link_args,
         ["-importcfg", importcfg],
         ["-o", out],
         main_pkg_o,
     ]
-    actions.run(cmd, env = env_vars, category = "go_link", identifier = identifier, allow_cache_upload = allow_cache_upload)
+    actions.run(
+        cmd,
+        env = env_vars,
+        category = "go_link",
+        identifier = identifier,
+        allow_cache_upload = allow_cache_upload,
+        metadata_env_var = ACTION_METADATA_ENV,
+        metadata_path = "action_metadata.json",
+        incremental_metadata_ignore_tags = [tools],
+    )
     return []
 
 _link = dynamic_actions(
@@ -325,10 +370,15 @@ _link = dynamic_actions(
     attrs = {
         "go_stdlib_value": dynattrs.dynamic_value(),  # GoStdlibDynamicValue
         "env_vars": dynattrs.value(dict[str, str | cmd_args | Artifact]),
+        "wrapper": dynattrs.value(cmd_args),
         "link_args": dynattrs.value(cmd_args),
         "main_pkg": dynattrs.value(GoPkg),
         "deps_pkgs": dynattrs.value(dict[str, GoPkg]),
         "shared": dynattrs.value(bool),
+        "build_mode": dynattrs.value(GoBuildMode),
+        "buildid_tool": dynattrs.value(RunInfo | None),
+        "tools": dynattrs.value(ArtifactTag),
+        "extld": dynattrs.value(Artifact | None),
         "identifier": dynattrs.value(str),
         "out": dynattrs.output(),
         "allow_cache_upload": dynattrs.value(bool | None),

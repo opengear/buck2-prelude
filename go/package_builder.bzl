@@ -13,7 +13,7 @@ load(
     "CGoBuildContext",  # @Unused used as type
     "build_cgo",
 )
-load(":compile.bzl", "GoPkgCompileInfo", "get_inherited_compile_pkgs", "infer_package_root")
+load(":compile.bzl", "ACTION_METADATA_ENV", "GoPkgCompileInfo", "get_inherited_compile_pkgs", "go_wrapper_action_id_cmd", "infer_package_root")
 load(
     ":coverage.bzl",
     "GoCoverageMode",  # @Unused used as type
@@ -28,6 +28,7 @@ load(
     "GoToolchainInfo",
     "GoVersion",  # @Unused used as type
     "get_toolchain_env_vars",
+    "go_wrapper_named_path_flags",
     "parse_go_version_output",
 )
 
@@ -363,7 +364,7 @@ def build_package(
 
     symabis = _symabis(actions, go_toolchain, params.pkg_import_path, params.main, params.standard, go_version, s_files, go_list.h_files, params.assembler_flags)
 
-    embedcfg = _embedcfg(actions, go_toolchain, params.pkg_import_path, params.package_root, params.embed_srcs, go_list.embed_patterns)
+    embed = _embedcfg(actions, go_toolchain, params.pkg_import_path, params.package_root, params.embed_srcs, go_list.embed_patterns)
 
     # Use -complete flag when compiling Go code only
     complete_flag = len(go_list.cgo_files) + len(s_files) + len(c_cxx_files) + len(go_list.syso_files) == 0
@@ -415,7 +416,7 @@ def build_package(
             standard = params.standard,
             go_version = go_version,
             coveragecfg = coveragecfg,
-            embedcfg = embedcfg,
+            embed = embed,
             symabis = symabis,
             gen_asmhdr = len(s_files) > 0,
         )
@@ -453,6 +454,12 @@ _libfuzzer_exclude_list = set([
     "time",
 ])
 
+# `cfg` lists each embedded file at its path under `srcs_dir`.
+_EmbedConfig = record(
+    cfg = field(Artifact),
+    srcs_dir = field(Artifact),
+)
+
 def _compile(
     actions: AnalysisActions,
     go_toolchain: GoToolchainInfo,
@@ -472,7 +479,7 @@ def _compile(
     standard: bool,
     go_version: GoVersion | None,
     coveragecfg: Artifact | None = None,
-    embedcfg: Artifact | None = None,
+    embed: _EmbedConfig | None = None,
     symabis: Artifact | None = None,
     gen_asmhdr: bool = False,
 ) -> (Artifact, Artifact, Artifact | None):
@@ -492,14 +499,34 @@ def _compile(
         # Before Go 1.27, the compiler resolves //line paths against cwd.
         trimpath.add([cmd_args(cmd_args(src, relative_to = cgo_gen_dir), src, delimiter = "=>") for src in cgo_srcs])
 
+    # The compile records the build ID `<A>/<A>`, with the action ID in both
+    # halves. cmd/go puts a content hash in the second half for its own
+    # build cache. Here the link reads this ID from the main package's
+    # export file and places it in the binary's ID.
+    wrapper, tools = go_wrapper_action_id_cmd(actions, go_toolchain, go_toolchain.compiler)
+
+    # The paths of the package's own artifacts contain the target's name.
+    named_paths = {
+        "asmhdr": asmhdr.as_output() if asmhdr else None,
+        "coveragecfg": coveragecfg,
+        "embed_srcs": embed.srcs_dir if embed else None,
+        "embedcfg": embed.cfg if embed else None,
+        "importcfg": importcfg,
+        "linkobj": out_a.as_output(),
+        "symabis": symabis,
+    }
     compile_cmd = cmd_args(
         [
-            go_toolchain.go_wrapper,
-            ["--go", go_toolchain.compiler],
+            wrapper,
+            go_wrapper_named_path_flags(named_paths),
+            # The embedcfg lists the embedded files by their paths under the
+            # target's directory. go_wrapper hashes the embedcfg's text in
+            # place of its digest, with that directory replaced by
+            # `$embed_srcs`.
+            ["--hashed-text-input", embed.cfg] if embed else [],
             "--",
             go_toolchain.compiler_flags,
             compiler_flags,
-            "-buildid=",
             "-nolocalimports",
             "-pack",
             ["-trimpath", trimpath],
@@ -512,7 +539,7 @@ def _compile(
             ["-d=libfuzzer"] if go_toolchain.fuzz and (not standard or pkg_import_path not in _libfuzzer_exclude_list) else [],
             ["-shared"] if shared else [],
             ["-coveragecfg", coveragecfg] if coveragecfg else [],
-            ["-embedcfg", embedcfg] if embedcfg else [],
+            ["-embedcfg", embed.cfg, cmd_args(hidden = embed.srcs_dir)] if embed else [],
             ["-symabis", symabis] if symabis else [],
             ["-asmhdr", asmhdr.as_output()] if asmhdr else [],
             ["-complete"] if complete else [],
@@ -528,6 +555,9 @@ def _compile(
         identifier = "{} [{}]".format(pkg_import_path, build_variant_id),
         error_handler = go_build_error_handler,
         allow_cache_upload = go_toolchain.allow_cache_upload,
+        metadata_env_var = ACTION_METADATA_ENV,
+        metadata_path = "{}_action_metadata.json".format(build_variant_id),
+        incremental_metadata_ignore_tags = [tools],
     )
 
     return (out_x, out_a, asmhdr)
@@ -653,7 +683,7 @@ def _pack(
 
 def _embedcfg(
     actions: AnalysisActions, go_toolchain: GoToolchainInfo, pkg_import_path: str, package_root: str, embed_srcs: dict[str, Artifact], embed_patterns: list[str]
-) -> Artifact | None:
+) -> _EmbedConfig | None:
     if len(embed_patterns) == 0:
         return None
 
@@ -674,7 +704,7 @@ def _embedcfg(
 
     actions.run(embed_cmd, category = "go_embedcfg", identifier = pkg_import_path, allow_cache_upload = go_toolchain.allow_cache_upload)
 
-    return embedcfg.with_associated_artifacts([srcs_dir])
+    return _EmbedConfig(cfg = embedcfg, srcs_dir = srcs_dir)
 
 # Versions `go tool asm` accepts for GOARM64, after stripping ,lse and
 # ,crypto: v8.0 through v8.9, or v9.0 through v9.5 (ParseGoarm64 in

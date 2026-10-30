@@ -21,12 +21,33 @@ GoDistrInfo = provider(
     },
 )
 
+# The token `go_wrapper` replaces with its working directory in its arguments
+# and in the values of its `--hash-env` variables. `go_wrapper` computes the
+# action ID before it replaces the token. It therefore hashes the same text
+# for a path written with the token in every action root. Must equal
+# `cwdPlaceholder` in go/tools/go_buildid.go.
+GO_WRAPPER_CWD_PLACEHOLDER = "%cwd%"
+
+# Renders one `--named-path NAME=PATH` flag for each path, and skips a path
+# whose value is None. `go_wrapper` hashes each occurrence of a named path
+# as `$NAME` in the arguments, the `--hash-env` values and the hashed text
+# inputs. Name each path that contains the target's name or a hash that
+# differs between build machines. A name replaces the path's text only: the
+# digests of its files, where the action metadata lists them, stay in the
+# action ID.
+def go_wrapper_named_path_flags(paths: dict[str, Artifact | OutputArtifact | TaggedCommandLine | None]) -> list[list[str | cmd_args]]:
+    return [["--named-path", cmd_args(name, "=", path, delimiter = "")] for name, path in sorted(paths.items()) if path != None]
+
 GoToolchainInfo = provider(
     # @unsorted-dict-items
     fields = {
         "allow_cache_upload": provider_field(bool | None, default = None),
         "assembler": provider_field(RunInfo),
         "assembler_flags": provider_field(typing.Any, default = []),
+        # cmd/buildid. The link runs it to read the main package's build ID
+        # and to write the binary's content ID. When unset, a binary's
+        # build ID is the link's action ID twice.
+        "buildid": provider_field(RunInfo | None, default = None),
         "cxx_compiler_flags": provider_field(typing.Any, default = []),
         "cgo": provider_field(RunInfo),
         "gen_embedcfg": provider_field(RunInfo),
