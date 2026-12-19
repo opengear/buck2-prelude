@@ -7,7 +7,7 @@
 # above-listed licenses.
 
 load(":go_list.bzl", "GoListOut")
-load(":toolchain.bzl", "GoToolchainInfo", "get_toolchain_env_vars")
+load(":toolchain.bzl", "GO_HERMETIC_ENV", "GoToolchainInfo", "get_toolchain_env_vars")
 
 def go_list_stdlib(actions: AnalysisActions, go_toolchain: GoToolchainInfo, cgo_enabled: bool) -> Artifact:
     env = get_toolchain_env_vars(go_toolchain)
@@ -19,8 +19,7 @@ def go_list_stdlib(actions: AnalysisActions, go_toolchain: GoToolchainInfo, cgo_
     env["GOROOT"] = cmd_args(go_toolchain.env_go_root.project("src"), parent = 1)
 
     env["CGO_ENABLED"] = "1" if cgo_enabled else "0"
-    env["GOENV"] = "off"
-    env["GOTOOLCHAIN"] = "local"
+    env.update(GO_HERMETIC_ENV)
 
     go_list_stdlib_out = actions.declare_output("go_list_stdlib.txt", has_content_based_path = True)
     go_list_args = [

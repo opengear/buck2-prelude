@@ -99,6 +99,12 @@ def arch_env_key(goarch: str) -> str:
         fail("Looking up the architecture-specific environment variable for GOARCH '{}': cmd/go defines one only for {}".format(goarch, ", ".join(sorted(_GO_ARCH_ENV_KEYS))))
     return _GO_ARCH_ENV_KEYS[goarch]
 
+# Environment a rule gives each `go` command it runs. GOENV=off makes `go`
+# skip the user's `go env -w` file, which can set GOTOOLCHAIN and GOFLAGS.
+# GOTOOLCHAIN=local stops `go` from switching to another toolchain when a
+# go.mod in the working directory requires a newer release.
+GO_HERMETIC_ENV = {"GOENV": "off", "GOTOOLCHAIN": "local"}
+
 def get_toolchain_env_vars(toolchain: GoToolchainInfo) -> dict[str, str | cmd_args | Artifact]:
     env = {
         "GOARCH": toolchain.env_go_arch,
@@ -163,19 +169,13 @@ def go_version_file(actions: AnalysisActions, go_wrapper: RunInfo, go: RunInfo, 
     output = actions.declare_output("go_version.txt", has_content_based_path = True)
     actions.run(
         cmd_args(go_wrapper, ["--go", go], ["--output", output.as_output()], "--", "version"),
-        env = {
+        env = GO_HERMETIC_ENV | {
             # `go` is a projection of `bin/go`, and Buck2 gives an action only
             # the projected path of a projected artifact. The sandbox then
             # lacks GOROOT's `pkg/tool`, and `go` cannot locate its root from
             # its own path (findGOROOT in cmd/go/internal/cfg). Setting
             # GOROOT points `go` at the tree.
             "GOROOT": go_root,
-            # GOTOOLCHAIN=local keeps `go` on this tree when a go.mod in the
-            # working directory names a newer release. GOENV=off keeps the user's
-            # `go env -w` file, which can set GOTOOLCHAIN and GOFLAGS, out of the
-            # run.
-            "GOENV": "off",
-            "GOTOOLCHAIN": "local",
         },
         category = "go_version",
         allow_cache_upload = allow_cache_upload,

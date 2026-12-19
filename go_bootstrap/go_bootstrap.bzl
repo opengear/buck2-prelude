@@ -11,6 +11,7 @@ load("@prelude//:prelude_rule.bzl", "prelude_rule")
 load("@prelude//decls:common.bzl", "buck")
 load("@prelude//decls:toolchains_common.bzl", "toolchains_common")
 load("@prelude//go:attrs.bzl", "go_common")
+load("@prelude//go:toolchain.bzl", "GO_HERMETIC_ENV")
 load(":toolchain.bzl", "GoBootstrapToolchainInfo")
 
 def go_bootstrap_binary_impl(ctx: AnalysisContext) -> list[Provider]:
@@ -42,13 +43,11 @@ def go_bootstrap_binary_impl(ctx: AnalysisContext) -> list[Provider]:
         ctx.attrs.build_args,
     ])
 
-    env = {
+    env = GO_HERMETIC_ENV | {
         "CGO_ENABLED": "0",
         "GO111MODULE": "",
         "GOARCH": go_toolchain.env_go_arch,
-        "GOENV": "off",
         "GOOS": go_toolchain.env_go_os,
-        "GOTOOLCHAIN": "local",
     }
 
     if go_toolchain.env_go_root != None:
