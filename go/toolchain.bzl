@@ -28,6 +28,16 @@ GoDistrInfo = provider(
 # `cwdPlaceholder` in go/tools/go_buildid.go.
 GO_WRAPPER_CWD_PLACEHOLDER = "%cwd%"
 
+# Renders one `--named-path NAME=PATH` flag for each path, and skips a path
+# whose value is None. `go_wrapper` hashes each occurrence of a named path
+# as `$NAME` in the arguments, the `--hash-env` values and the hashed text
+# inputs. Name each path that contains the target's name or a hash that
+# differs between build machines. A name replaces the path's text only: the
+# digests of its files, where the action metadata lists them, stay in the
+# action ID.
+def go_wrapper_named_path_flags(paths: dict[str, Artifact | OutputArtifact | TaggedCommandLine | None]) -> list[list[str | cmd_args]]:
+    return [["--named-path", cmd_args(name, "=", path, delimiter = "")] for name, path in sorted(paths.items()) if path != None]
+
 GoToolchainInfo = provider(
     # @unsorted-dict-items
     fields = {

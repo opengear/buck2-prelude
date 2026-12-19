@@ -11,13 +11,12 @@
 package main
 
 import (
-	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"slices"
@@ -42,13 +41,19 @@ var goBuildEnv = []string{
 const actionMetadataVersion = 1
 
 // actionMetadata is the shape of the action metadata file Buck2 writes for
-// metadata_env_var and metadata_path on actions.run. actionID reads its
-// version and each entry's digest.
+// metadata_env_var and metadata_path on actions.run. It lists each input
+// file of the action once, and it lists a directory input as the files
+// under it.
 type actionMetadata struct {
-	Version int `json:"version"`
-	Digests []struct {
-		Digest string `json:"digest"`
-	} `json:"digests"`
+	Version int                   `json:"version"`
+	Digests []actionMetadataEntry `json:"digests"`
+}
+
+// actionMetadataEntry is one input file in Buck2's action metadata: its
+// path in the action root and its digest.
+type actionMetadataEntry struct {
+	Path   string `json:"path"`
+	Digest string `json:"digest"`
 }
 
 // unsetHashEnvError reports a hashEnv variable that the environment leaves
@@ -62,64 +67,336 @@ func (e *unsetHashEnvError) Error() string {
 	return fmt.Sprintf("hashed environment variable %q is unset", e.Name)
 }
 
+// namedPath pairs a path with the name actionID hashes in its place.
+type namedPath struct {
+	Name, Path string
+}
+
+// namedPathFormError reports a --named-path value outside the NAME=PATH
+// form, or one with an empty name or path.
+type namedPathFormError struct {
+	Value string
+}
+
+func (e *namedPathFormError) Error() string {
+	return fmt.Sprintf("value %q lacks the NAME=PATH form with a non-empty NAME and PATH", e.Value)
+}
+
+// parseNamedPath parses a --named-path value of the form NAME=PATH. The
+// name ends at the first "=", and the path may hold further "=" characters.
+func parseNamedPath(value string) (namedPath, error) {
+	name, path, _ := strings.Cut(value, "=")
+	if name == "" || path == "" {
+		return namedPath{}, &namedPathFormError{Value: value}
+	}
+	return namedPath{Name: name, Path: path}, nil
+}
+
 // actionID hashes these inputs into a Go action ID:
-//   - the input digests listed in Buck2's action metadata at metadataPath;
-//   - the tool's arguments in toolArgs;
-//   - the goBuildEnv variables set in env;
-//   - the env values of the variables named in hashEnv, in an order
-//     independent of how hashEnv lists them.
+//   - inputs.ToolID, and inputs.CCID when set;
+//   - the input digests listed in Buck2's action metadata at
+//     inputs.MetadataPath, apart from the text inputs: the argument files in
+//     toolArgs and the files in inputs.HashedTextInputs;
+//   - the text of each file in inputs.HashedTextInputs, with each named
+//     path replaced by its name;
+//   - the tool's arguments in toolArgs, with each @file argument replaced
+//     by the lines of the file, each -o value emptied the way cmd/go leaves
+//     the output path out of its own action IDs, and each named path
+//     replaced by its name;
+//   - the goBuildEnv variables set in inputs.Env;
+//   - the values of the variables named in inputs.HashEnv, with each named
+//     path replaced by its name, in an order independent of how
+//     inputs.HashEnv lists them.
 //
-// It renders the hash in the form cmd/internal/buildid.HashToString
-// produces. When env leaves a hashEnv name unset, actionID returns an
-// *unsetHashEnvError.
-func actionID(metadataPath string, toolArgs []string, env map[string]string, hashEnv []string) (string, error) {
-	data, err := os.ReadFile(metadataPath)
+// Two actions whose named paths differ compute one ID when everything else
+// matches, even where a text input holds those paths.
+//
+// actionID renders the hash in the form cmd/internal/buildid.HashToString
+// produces. When inputs.Env leaves an inputs.HashEnv name unset, actionID
+// returns an *unsetHashEnvError.
+func actionID(toolArgs []string, inputs buildIDInputs) (string, error) {
+	data, err := os.ReadFile(inputs.MetadataPath)
 	if err != nil {
-		return "", fmt.Errorf("reading action metadata %q: %w", metadataPath, err)
+		return "", fmt.Errorf("reading action metadata %q: %w", inputs.MetadataPath, err)
 	}
 	var metadata actionMetadata
 	if err := json.Unmarshal(data, &metadata); err != nil {
-		return "", fmt.Errorf("parsing action metadata %q: %w", metadataPath, err)
+		return "", fmt.Errorf("parsing action metadata %q: %w", inputs.MetadataPath, err)
 	}
 	if metadata.Version != actionMetadataVersion {
-		return "", fmt.Errorf("action metadata %q has version %d, and go_wrapper reads version %d", metadataPath, metadata.Version, actionMetadataVersion)
+		return "", fmt.Errorf("action metadata %q has version %d, and go_wrapper reads version %d", inputs.MetadataPath, metadata.Version, actionMetadataVersion)
 	}
+	args, argsFiles, err := expandArgsFiles(toolArgs)
+	if err != nil {
+		return "", fmt.Errorf("expanding argument files: %w", err)
+	}
+	texts := make([]string, len(inputs.HashedTextInputs))
+	for i, file := range inputs.HashedTextInputs {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			return "", fmt.Errorf("reading hashed text input %q: %w", file, err)
+		}
+		texts[i] = string(data)
+	}
+	textInputs := slices.Concat(argsFiles, inputs.HashedTextInputs)
 	digests := make([]string, 0, len(metadata.Digests))
 	for _, entry := range metadata.Digests {
-		digests = append(digests, entry.Digest)
+		if !slices.Contains(textInputs, entry.Path) {
+			digests = append(digests, entry.Digest)
+		}
 	}
 	slices.Sort(digests)
+	paths := newPathReplacer(inputs.NamedPaths)
 
 	h := sha256.New()
+	fmt.Fprintf(h, "tool %q\n", inputs.ToolID)
+	if inputs.CCID != "" {
+		fmt.Fprintf(h, "cc %q\n", inputs.CCID)
+	}
 	for _, digest := range digests {
 		fmt.Fprintf(h, "input %q\n", digest)
 	}
-	for _, arg := range toolArgs {
-		fmt.Fprintf(h, "arg %q\n", arg)
+	for _, text := range texts {
+		fmt.Fprintf(h, "text-input %q\n", paths.replace(text))
+	}
+	for _, arg := range hashedArgs(args) {
+		fmt.Fprintf(h, "arg %q\n", paths.replace(arg))
 	}
 	for _, key := range goBuildEnv {
-		if value, ok := env[key]; ok {
+		if value, ok := inputs.Env[key]; ok {
 			fmt.Fprintf(h, "env %s=%q\n", key, value)
 		}
 	}
-	for _, key := range slices.Sorted(slices.Values(hashEnv)) {
-		value, ok := env[key]
+	for _, key := range slices.Sorted(slices.Values(inputs.HashEnv)) {
+		value, ok := inputs.Env[key]
 		if !ok {
 			return "", &unsetHashEnvError{Name: key}
 		}
-		fmt.Fprintf(h, "hashed-env %s=%q\n", key, value)
+		fmt.Fprintf(h, "hashed-env %s=%q\n", key, paths.replace(value))
 	}
 	sum := h.Sum(nil)
 	// The 20-character form of cmd/internal/buildid.HashToString.
 	return base64.RawURLEncoding.EncodeToString(sum[:15]), nil
 }
 
+// expandArgsFiles returns args with each @file argument replaced by the
+// lines of the file, one argument per line, and the paths of those files.
+func expandArgsFiles(args []string) (expanded, files []string, err error) {
+	for _, arg := range args {
+		file, ok := strings.CutPrefix(arg, "@")
+		if !ok {
+			expanded = append(expanded, arg)
+			continue
+		}
+		data, err := os.ReadFile(file)
+		if err != nil {
+			return nil, nil, fmt.Errorf("reading argument file %q: %w", file, err)
+		}
+		for line := range strings.Lines(string(data)) {
+			expanded = append(expanded, strings.TrimSuffix(line, "\n"))
+		}
+		files = append(files, file)
+	}
+	return expanded, files, nil
+}
+
+// hashedArgs returns a copy of args with the value of each -o occurrence
+// emptied and the flag itself kept.
+func hashedArgs(args []string) []string {
+	hashed := slices.Clone(args)
+	for _, occurrence := range scanFlag(args, "o") {
+		switch occurrence.Form {
+		case flagValueNext:
+			hashed[occurrence.Index+1] = ""
+		case flagValueAttached:
+			hashed[occurrence.Index] = strings.TrimSuffix(args[occurrence.Index], occurrence.Value)
+		}
+	}
+	return hashed
+}
+
+// pathReplacer replaces each named path in a string with "$" and the
+// path's name.
+type pathReplacer struct {
+	// paths lists the longest path first, so that a path inside another
+	// path wins where both match.
+	paths []namedPath
+}
+
+func newPathReplacer(paths []namedPath) pathReplacer {
+	sorted := slices.Clone(paths)
+	slices.SortStableFunc(sorted, func(a, b namedPath) int { return cmp.Compare(len(b.Path), len(a.Path)) })
+	return pathReplacer{paths: sorted}
+}
+
+// replace returns s with each occurrence of a named path replaced by
+// "$<name>". An occurrence counts when it ends a path segment: s ends there,
+// or the next character is outside [A-Za-z0-9._+-]. The character before it
+// may be anything, so a path inside "-I<path>/include" or "%cwd%/<path>"
+// matches.
+func (r pathReplacer) replace(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		if named, ok := r.pathAt(s, i); ok {
+			b.WriteString("$" + named.Name)
+			i += len(named.Path)
+			continue
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
+}
+
+// pathAt returns the longest named path that occurs in s at index i and
+// ends a path segment there.
+func (r pathReplacer) pathAt(s string, i int) (namedPath, bool) {
+	for _, named := range r.paths {
+		end := i + len(named.Path)
+		if strings.HasPrefix(s[i:], named.Path) && (end == len(s) || !continuesPathSegment(s[end])) {
+			return named, true
+		}
+	}
+	return namedPath{}, false
+}
+
+// continuesPathSegment reports whether c can continue a file or directory
+// name, as in "goroot2" or "goroot.bak".
+func continuesPathSegment(c byte) bool {
+	return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || strings.IndexByte("._+-", c) >= 0
+}
+
+// emptyFirstLineError reports a program whose standard output starts with
+// an empty line, or that printed nothing.
+type emptyFirstLineError struct {
+	Program string
+	Args    []string
+}
+
+func (e *emptyFirstLineError) Error() string {
+	return fmt.Sprintf("%q with arguments %q printed nothing on its first line", e.Program, e.Args)
+}
+
+// develVersionLineError reports a version line from a development toolchain
+// whose last field lacks a usable content ID: the field is missing the
+// buildID= prefix, or the content ID after its last "/" is empty.
+type develVersionLineError struct {
+	Tool string
+	Line string
+}
+
+func (e *develVersionLineError) Error() string {
+	return fmt.Sprintf("devel version line %q from %q lacks a content ID in a trailing buildID= field", e.Line, e.Tool)
+}
+
+// blankCCError reports a CC value that holds only white space.
+type blankCCError struct {
+	Value string
+}
+
+func (e *blankCCError) Error() string {
+	return fmt.Sprintf("CC value %q is blank", e.Value)
+}
+
+// firstOutputLine runs program with args and env as its whole environment,
+// and returns the first line of its standard output with surrounding white
+// space trimmed. The program's standard error goes to the wrapper's. When
+// the first line is empty, firstOutputLine returns an *emptyFirstLineError.
+func firstOutputLine(program string, args, env []string) (string, error) {
+	cmd := exec.Command(program, args...)
+	// A nil Env would give the program the wrapper's environment.
+	cmd.Env = append([]string{}, env...)
+	cmd.Stderr = os.Stderr
+	stdout, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("running %q: %w", program, err)
+	}
+	line, _, _ := strings.Cut(string(stdout), "\n")
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return "", &emptyFirstLineError{Program: program, Args: args}
+	}
+	return line, nil
+}
+
+// toolID returns the identity of a Go tool, the way cmd/go's Builder.toolID
+// computes it: tool runs with args, such as -V=full, and env as its whole
+// environment. For a release toolchain, the whole first output line is the
+// identity, and that line is the same on every build machine. A line with a
+// "devel" field identifies the tool by the content ID in its trailing
+// buildID= field. When a devel line lacks a content ID there, toolID returns
+// a *develVersionLineError.
+func toolID(tool string, args, env []string) (string, error) {
+	line, err := firstOutputLine(tool, args, env)
+	if err != nil {
+		return "", fmt.Errorf("reading version line: %w", err)
+	}
+	fields := strings.Fields(line)
+	if !slices.Contains(fields, "devel") {
+		return line, nil
+	}
+	buildID, ok := strings.CutPrefix(fields[len(fields)-1], "buildID=")
+	contentID := buildID[strings.LastIndex(buildID, "/")+1:]
+	if !ok || contentID == "" {
+		return "", &develVersionLineError{Tool: tool, Line: line}
+	}
+	return contentID, nil
+}
+
+// ccID returns the identity of the C compiler in cc, a CC value that holds
+// the compiler and its flags. The identity is the first line of
+// `<compiler> --version`, which states a release compiler's version. ccID
+// replaces %cwd% with cwd in the compiler path, and the compiler runs with
+// env as its whole environment.
+func ccID(cc, cwd string, env []string) (string, error) {
+	fields := strings.Fields(strings.ReplaceAll(cc, cwdPlaceholder, cwd))
+	if len(fields) == 0 {
+		return "", &blankCCError{Value: cc}
+	}
+	line, err := firstOutputLine(fields[0], []string{"--version"}, env)
+	if err != nil {
+		return "", fmt.Errorf("reading version line: %w", err)
+	}
+	return line, nil
+}
+
+// errCCUnset reports --cc-id with the CC variable unset.
+var errCCUnset = errors.New("--cc-id needs CC in the environment, and CC is unset")
+
+// identifyTools returns the identities f selects for the action ID. When
+// f.ToolIDArgs is set, tool is the identity toolID returns for wrapped.
+// When f.HashCC is ccVersionHashed, cc is the line ccID returns for the CC
+// variable in env. Each result is empty when f leaves it out. Both programs
+// run in the environment childEnv builds for the wrapped tool. identifyTools
+// returns errCCUnset if f.HashCC is ccVersionHashed and env leaves CC unset.
+func identifyTools(f buildIDFlags, wrapped string, env map[string]string, cwd string) (tool, cc string, err error) {
+	toolEnv := childEnv(env, f.HashEnv, cwd)
+	if len(f.ToolIDArgs) > 0 {
+		tool, err = toolID(wrapped, f.ToolIDArgs, toolEnv)
+		if err != nil {
+			return "", "", fmt.Errorf("identifying tool %q: %w", wrapped, err)
+		}
+	}
+	if f.HashCC == ccVersionHashed {
+		value, ok := env["CC"]
+		if !ok {
+			return "", "", errCCUnset
+		}
+		cc, err = ccID(value, cwd, toolEnv)
+		if err != nil {
+			return "", "", fmt.Errorf("identifying C compiler in CC %q: %w", value, err)
+		}
+	}
+	return tool, cc, nil
+}
+
 // runBuildIDTool runs the buildid tool at buildIDTool with args, inheriting
-// the wrapper's environment. The result of cmd/buildid depends only on its
-// arguments and the files they name.
-func runBuildIDTool(buildIDTool string, stdout io.Writer, args ...string) error {
+// the wrapper's environment, and sends its output to the wrapper's standard
+// error. The result of cmd/buildid depends only on its arguments and the
+// files they name.
+func runBuildIDTool(buildIDTool string, args ...string) error {
 	cmd := exec.Command(buildIDTool, args...)
-	cmd.Stdout = stdout
+	cmd.Stdout = os.Stderr
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("running %q: %w", buildIDTool, err)
@@ -128,14 +405,12 @@ func runBuildIDTool(buildIDTool string, stdout io.Writer, args ...string) error 
 }
 
 // readBuildID returns the build ID that `go tool buildid` reads from file.
+// When file records an empty build ID, readBuildID returns an
+// *emptyFirstLineError.
 func readBuildID(buildIDTool, file string) (string, error) {
-	var stdout bytes.Buffer
-	if err := runBuildIDTool(buildIDTool, &stdout, file); err != nil {
+	id, err := firstOutputLine(buildIDTool, []string{file}, os.Environ())
+	if err != nil {
 		return "", fmt.Errorf("reading build ID of %q: %w", file, err)
-	}
-	id := strings.TrimSpace(stdout.String())
-	if id == "" {
-		return "", fmt.Errorf("file %q records an empty build ID", file)
 	}
 	return id, nil
 }
@@ -144,7 +419,7 @@ func readBuildID(buildIDTool, file string) (string, error) {
 // ID, to the hash of the file's contents, the way `go build` does after it
 // links.
 func writeContentID(buildIDTool, file string) error {
-	if err := runBuildIDTool(buildIDTool, os.Stderr, "-w", file); err != nil {
+	if err := runBuildIDTool(buildIDTool, "-w", file); err != nil {
 		return fmt.Errorf("writing content ID of %q: %w", file, err)
 	}
 	return nil
@@ -182,13 +457,29 @@ var (
 // buildIDFlags holds the parsed wrapper flags that control the -buildid and
 // the content ID.
 type buildIDFlags struct {
-	Placement      buildIDPlacement
-	HashEnv        []string
-	ActionIDEnv    string
-	MainExport     string
-	WriteContentID bool
-	BuildIDTool    string
+	Placement        buildIDPlacement
+	HashEnv          []string
+	NamedPaths       []namedPath
+	HashedTextInputs []string
+	ToolIDArgs       []string
+	HashCC           ccHashMode
+	ActionIDEnv      string
+	MainExport       string
+	WriteContentID   bool
+	BuildIDTool      string
 }
+
+// ccHashMode selects whether the action ID includes the C compiler's
+// identity.
+type ccHashMode int
+
+const (
+	// ccUnhashed leaves the C compiler out of the action ID.
+	ccUnhashed ccHashMode = iota
+	// ccVersionHashed puts the line ccID returns for the CC variable into the
+	// action ID.
+	ccVersionHashed
+)
 
 // missingFlagError reports wrapper flags that need a flag the command line
 // leaves out.
@@ -213,15 +504,36 @@ func (e *missingFlagError) Error() string {
 }
 
 // checkBuildIDFlags returns a *missingFlagError when a flag is set without
-// a flag it requires. --buildid-ldflags, --hash-env, --main-export and
+// a flag it requires. --buildid-ldflags, --hash-env, --named-path,
+// --hashed-text-input, --tool-id-arg, --cc-id, --main-export and
 // --write-content-id each require --action-id-env. The last two also
-// require --buildid-tool.
+// require --buildid-tool. --action-id-env requires --tool-id-arg, so every
+// action ID depends on the identity of the tool that runs.
 func checkBuildIDFlags(f buildIDFlags) error {
 	if f.Placement == buildIDInLdflags && f.ActionIDEnv == "" {
 		return &missingFlagError{Flags: []string{"--buildid-ldflags"}, Needs: "--action-id-env"}
 	}
-	if len(f.HashEnv) > 0 && f.ActionIDEnv == "" {
-		return &missingFlagError{Flags: []string{"--hash-env"}, Needs: "--action-id-env"}
+	var hashed []string
+	if len(f.HashEnv) > 0 {
+		hashed = append(hashed, "--hash-env")
+	}
+	if len(f.NamedPaths) > 0 {
+		hashed = append(hashed, "--named-path")
+	}
+	if len(f.HashedTextInputs) > 0 {
+		hashed = append(hashed, "--hashed-text-input")
+	}
+	if len(f.ToolIDArgs) > 0 {
+		hashed = append(hashed, "--tool-id-arg")
+	}
+	if f.HashCC == ccVersionHashed {
+		hashed = append(hashed, "--cc-id")
+	}
+	if len(hashed) > 0 && f.ActionIDEnv == "" {
+		return &missingFlagError{Flags: hashed, Needs: "--action-id-env"}
+	}
+	if f.ActionIDEnv != "" && len(f.ToolIDArgs) == 0 {
+		return &missingFlagError{Flags: []string{"--action-id-env"}, Needs: "--tool-id-arg"}
 	}
 	if f.MainExport != "" || f.WriteContentID {
 		contentIDFlags := []string{"--main-export", "--write-content-id"}
@@ -241,8 +553,17 @@ type buildIDInputs struct {
 	MetadataPath string
 	Env          map[string]string
 	HashEnv      []string
-	MainBuildID  string
-	Placement    buildIDPlacement
+	NamedPaths   []namedPath
+	// HashedTextInputs lists input files whose text contains paths, such as
+	// an embedcfg. actionID hashes each file's text in place of its digest.
+	HashedTextInputs []string
+	// ToolID is the identity toolID returns for the wrapped tool.
+	ToolID string
+	// CCID is the line ccID returns for the CC variable, or empty when the
+	// action ID leaves the C compiler out.
+	CCID        string
+	MainBuildID string
+	Placement   buildIDPlacement
 }
 
 // toolArgs returns the wrapped tool's arguments with every %cwd% replaced by
@@ -271,7 +592,7 @@ func toolArgs(args []string, inputs buildIDInputs, cwd string) ([]string, error)
 		default:
 			return nil, fmt.Errorf("placing build ID: unknown placement %d", inputs.Placement)
 		}
-		id, err := actionID(inputs.MetadataPath, args, inputs.Env, inputs.HashEnv)
+		id, err := actionID(args, inputs)
 		if err != nil {
 			return nil, fmt.Errorf("computing action ID: %w", err)
 		}
