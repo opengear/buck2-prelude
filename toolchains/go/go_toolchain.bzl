@@ -52,7 +52,7 @@ def _go_toolchain_impl(ctx):
             env_go_experiment = ctx.attrs.env_go_experiment,
             linker = go_distr.tool_link,
             linker_flags = ctx.attrs.linker_flags,
-            packer = ctx.attrs.tool_pack[RunInfo],
+            packer = ctx.attrs.go_pack[RunInfo],
             build_tags = ctx.attrs.build_tags,
             asan = ctx.attrs.asan,
             race = ctx.attrs.race,
@@ -85,7 +85,7 @@ go_toolchain = rule(
         "pkg_analyzer": attrs.exec_dep(providers = [RunInfo], default = "prelude//go/tools:pkg_analyzer"),
         "race": attrs.bool(default = False),
         "tool_buildid": attrs.exec_dep(providers = [RunInfo], default = "prelude//go/tools:tool_buildid"),
-        "tool_pack": attrs.exec_dep(providers = [RunInfo], default = "prelude//go/tools:tool_pack"),
+        "go_pack": attrs.exec_dep(providers = [RunInfo], default = "prelude//go/tools:go_pack"),
     },
 )
 
