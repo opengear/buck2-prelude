@@ -23,9 +23,9 @@ GoDistrInfo = provider(
 
 # The token `go_wrapper` replaces with its working directory in its arguments
 # and in the values of its `--hash-env` variables. `go_wrapper` computes the
-# action ID before it replaces the token. A path written with the token then
-# hashes the same in every action root. Must equal `cwdPlaceholder` in
-# go/tools/go_buildid.go.
+# action ID before it replaces the token. It therefore hashes the same text
+# for a path written with the token in every action root. Must equal
+# `cwdPlaceholder` in go/tools/go_buildid.go.
 GO_WRAPPER_CWD_PLACEHOLDER = "%cwd%"
 
 GoToolchainInfo = provider(

@@ -24,8 +24,8 @@ import (
 	"strings"
 )
 
-// goBuildEnv lists the environment variables the action ID hashes: the
-// ones cmd/go hashes in buildActionID and printLinkerConfig
+// goBuildEnv lists the environment variables actionID hashes: the ones
+// cmd/go hashes in buildActionID and printLinkerConfig
 // (cmd/go/internal/work/exec.go), plus GODEBUG. The rules pass the
 // toolchain's GODEBUG to every tool, and each tool's Go runtime and
 // standard library read it. os/exec's execerrdot setting, for one, changes
@@ -52,7 +52,8 @@ type actionMetadata struct {
 }
 
 // unsetHashEnvError reports a hashEnv variable that the environment leaves
-// unset. A variable set to the empty string hashes as that empty value.
+// unset. actionID hashes a variable set to the empty string as that empty
+// value.
 type unsetHashEnvError struct {
 	Name string
 }
