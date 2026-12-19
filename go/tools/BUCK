@@ -20,14 +20,6 @@ prelude.go_bootstrap_binary(
 )
 
 prelude.go_bootstrap_binary(
-    name = "tool_pack",
-    build_args = [
-        "cmd/pack",
-    ],
-    visibility = ["PUBLIC"],
-)
-
-prelude.go_bootstrap_binary(
     name = "go_wrapper",
     srcs = [
         "buildid.go",
@@ -97,6 +89,17 @@ prelude.go_bootstrap_binary(
     ],
 )
 
+prelude.go_bootstrap_binary(
+    name = "go_pack",
+    srcs = ["go_pack.go"],
+    build_args = [
+        "go_pack.go",
+    ],
+    visibility = [
+        "PUBLIC",
+    ],
+)
+
 prelude.go_test(
     name = "gen_embedcfg_test",
     srcs = [
@@ -117,6 +120,14 @@ prelude.go_test(
     env = {
         "GO_BUILDID_TOOL": "$(location :tool_buildid)",
     },
+)
+
+prelude.go_test(
+    name = "go_pack_test",
+    srcs = [
+        "go_pack.go",
+        "go_pack_test.go",
+    ],
 )
 
 prelude.go_test(

@@ -665,7 +665,6 @@ def _pack(
 
     pack_cmd = [
         go_toolchain.packer,
-        "c",
         pkg_file.as_output(),
         a_file,
         o_files,

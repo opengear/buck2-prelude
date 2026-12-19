@@ -144,7 +144,6 @@ def _combine_package(ctx: AnalysisContext, pkg_import_path: str, a_file: Artifac
 
     pack_cmd = [
         go_toolchain.packer,
-        "c",
         pkg_file.as_output(),
         a_file,
         x_file,
