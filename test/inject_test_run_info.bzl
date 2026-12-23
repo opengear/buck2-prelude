@@ -11,7 +11,13 @@ load(
     "maybe_add_run_as_bundle_label",
 )
 
-def inject_test_run_info(ctx: AnalysisContext, test_info: ExternalRunnerTestInfo) -> list[Provider]:
+def inject_test_run_info(ctx: AnalysisContext, test_info: ExternalRunnerTestInfo, env_file_exec_group: ExecGroup | None = None) -> list[Provider]:
+    """Pairs `test_info` with a `RunInfo` that runs its command with its env.
+
+    The action that writes the env file runs in `env_file_exec_group`, or
+    in the default execution group when it is `None`.
+    """
+
     # Access this here so we get failures in CI if we forget to inject it
     # anywhere, regardless of whether an `env` is used.
     inject_test_env = ctx.attrs._inject_test_env[RunInfo]
@@ -33,6 +39,7 @@ def inject_test_run_info(ctx: AnalysisContext, test_info: ExternalRunnerTestInfo
         with_inputs = True,
         absolute = True,
         has_content_based_path = False,
+        exec_group = env_file_exec_group,
     )
 
     return [test_info, RunInfo(args = [inject_test_env, env_file, "--", test_info.command])]
