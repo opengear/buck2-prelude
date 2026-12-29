@@ -230,6 +230,7 @@ def link(
             soname = get_default_shared_library_name(cxx_toolchain.linker_info, ctx.label)
             soname_flags = get_shared_library_name_linker_flags(cxx_toolchain.linker_info.type, soname)
             ext_link_args.add(soname_flags)
+            ext_link_args.add(tools.tag_artifacts(cmd_args(cxx_toolchain.linker_info.shared_dep_runtime_ld_flags or [])))
 
         # Delegate to C++ linker...
         # TODO: It feels a bit inefficient to generate a wrapper file for every
